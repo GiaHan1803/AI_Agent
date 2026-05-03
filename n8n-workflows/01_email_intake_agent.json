@@ -1,0 +1,176 @@
+{
+  "id": "email-intake-agent-01",
+  "name": "01 — Email Intake Agent",
+  "nodes": [
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [{ "mode": "everyMinute", "value": 5 }]
+        },
+        "filters": {
+          "readStatus": "unread",
+          "includeSpamTrash": false
+        },
+        "simple": false
+      },
+      "id": "node-gmail-trigger",
+      "name": "Gmail Trigger",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1,
+      "position": [250, 300],
+      "credentials": { "gmailOAuth2": { "id": "", "name": "gmailOAuth2" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const raw = item.json;\n  let body = raw.snippet || raw.text || '';\n  body = body.replace(/<[^>]*>/g, '').substring(0, 2000);\n\n  results.push({\n    json: {\n      id: raw.id,\n      threadId: raw.threadId,\n      subject: raw.subject || '(no subject)',\n      from: raw.from?.value?.[0]?.address || raw.from || 'unknown',\n      date: raw.date,\n      body: body\n    }\n  });\n}\n\nreturn results;"
+      },
+      "id": "node-prepare",
+      "name": "Prepare & Sanitize",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [470, 300]
+    },
+    {
+      "parameters": {
+        "resource": "chat",
+        "operation": "sendMessage",
+        "model": "gpt-4o",
+        "options": {
+          "temperature": 0.2,
+          "maxTokens": 600
+        },
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "Bạn là Email AI Agent. Phân tích email và trả về JSON hợp lệ.\n\nPHÂN LOẠI PRIORITY:\n- URGENT: cần phản hồi trong 24h, deadline gấp, từ khách hàng/sếp quan trọng, vấn đề blocker\n- NORMAL: cần xử lý trong 2-3 ngày, không gấp\n- FYI: chỉ đọc để biết, newsletter, auto-notification, không cần action\n\nOUTPUT FORMAT (chỉ trả JSON, không thêm text, không dùng markdown code block):\n{\n  \"summary\": \"2-3 câu tóm tắt bằng tiếng Việt, rõ ràng, đủ ý\",\n  \"priority\": \"URGENT hoặc NORMAL hoặc FYI\",\n  \"action_required\": \"mô tả action cụ thể nếu có, null nếu không cần\",\n  \"deadline\": \"ngày/thời hạn cụ thể nếu đề cập, null nếu không có\",\n  \"category\": \"work | personal | finance | newsletter | support | other\",\n  \"sentiment\": \"positive | neutral | negative\",\n  \"key_points\": [\"điểm chính 1\", \"điểm chính 2\"]\n}\n\nRULES:\n- Luôn trả về JSON hợp lệ, không có ký tự nào ngoài JSON\n- key_points tối đa 3 điểm, mỗi điểm dưới 15 từ\n- summary phải đủ để người đọc hiểu mà không cần đọc email gốc\n- Nếu email là tiếng Anh, summary vẫn viết bằng tiếng Việt"
+            },
+            {
+              "role": "user",
+              "content": "=Subject: {{ $json.subject }}\nFrom: {{ $json.from }}\nDate: {{ $json.date }}\n\nBody:\n{{ $json.body }}"
+            }
+          ]
+        }
+      },
+      "id": "node-openai",
+      "name": "AI Agent Core",
+      "type": "n8n-nodes-base.openAi",
+      "typeVersion": 1,
+      "position": [690, 300],
+      "credentials": { "openAiApi": { "id": "", "name": "openAiApi" } }
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst emailNode = $('Prepare & Sanitize').first().json;\nconst results = [];\n\nfor (const item of items) {\n  let aiOutput;\n  const rawText = item.json.message?.content || item.json.text || JSON.stringify(item.json);\n  try {\n    const cleaned = rawText.replace(/```json\\n?/g, '').replace(/```\\n?/g, '').trim();\n    aiOutput = JSON.parse(cleaned);\n  } catch (e) {\n    aiOutput = {\n      summary: 'Parse error — AI trả về không hợp lệ',\n      priority: 'NORMAL',\n      action_required: null,\n      deadline: null,\n      category: 'other',\n      sentiment: 'neutral',\n      key_points: []\n    };\n  }\n\n  results.push({\n    json: {\n      email_id: emailNode.id,\n      thread_id: emailNode.threadId,\n      subject: emailNode.subject,\n      from_address: emailNode.from,\n      received_at: emailNode.date,\n      summary: aiOutput.summary,\n      priority: aiOutput.priority || 'NORMAL',\n      action_required: aiOutput.action_required || null,\n      deadline: aiOutput.deadline || null,\n      category: aiOutput.category || 'other',\n      sentiment: aiOutput.sentiment || 'neutral',\n      key_points: aiOutput.key_points || []\n    }\n  });\n}\n\nreturn results;"
+      },
+      "id": "node-parse",
+      "name": "Parse & Validate AI Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [910, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.LARAVEL_API_URL }}/api/emails",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Accept", "value": "application/json" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": { "redirect": { "redirect": {} }, "timeout": 10000 }
+      },
+      "id": "node-save-laravel",
+      "name": "Save to Laravel",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1130, 300],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $('Parse & Validate AI Output').item.json.priority }}",
+              "value2": "URGENT"
+            }
+          ]
+        }
+      },
+      "id": "node-if-urgent",
+      "name": "Route by Priority",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [1350, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const email = $('Parse & Validate AI Output').first().json;\n\nlet msg = `🚨 *EMAIL KHẨN CẤP*\\n\\n`;\nmsg += `📧 *${email.subject}*\\n`;\nmsg += `👤 Từ: ${email.from_address}\\n`;\nmsg += `📝 ${email.summary}\\n`;\n\nif (email.action_required) {\n  msg += `\\n⚡ *Cần làm:* ${email.action_required}\\n`;\n}\nif (email.deadline) {\n  msg += `⏰ *Deadline:* ${email.deadline}\\n`;\n}\nif (email.key_points && email.key_points.length > 0) {\n  msg += `\\n📌 *Điểm chính:*\\n`;\n  email.key_points.forEach(kp => {\n    msg += `  • ${kp}\\n`;\n  });\n}\n\nreturn [{ json: { message: msg } }];"
+      },
+      "id": "node-format-urgent",
+      "name": "Format Urgent Telegram Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1570, 260]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "={{ $json.message }}",
+        "additionalFields": { "parse_mode": "Markdown" }
+      },
+      "id": "node-telegram",
+      "name": "Send Urgent Alert",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1,
+      "position": [1790, 260],
+      "credentials": { "telegramApi": { "id": "", "name": "telegramApi" } }
+    },
+    {
+      "parameters": {
+        "content": "## Email Intake Agent\n\n**Chạy mỗi 5 phút:**\n1. Gmail Trigger — lấy email unread\n2. Prepare — strip HTML, chuẩn hóa\n3. AI Agent Core (GPT-4o) — phân tích, phân loại\n4. Parse — validate JSON output\n5. Save to Laravel — lưu vào MySQL\n6. Route — nếu URGENT → gửi Telegram",
+        "height": 250,
+        "width": 340,
+        "color": 5
+      },
+      "id": "node-sticky",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [230, 50]
+    }
+  ],
+  "connections": {
+    "Gmail Trigger": {
+      "main": [[ { "node": "Prepare & Sanitize", "type": "main", "index": 0 } ]]
+    },
+    "Prepare & Sanitize": {
+      "main": [[ { "node": "AI Agent Core", "type": "main", "index": 0 } ]]
+    },
+    "AI Agent Core": {
+      "main": [[ { "node": "Parse & Validate AI Output", "type": "main", "index": 0 } ]]
+    },
+    "Parse & Validate AI Output": {
+      "main": [[ { "node": "Save to Laravel", "type": "main", "index": 0 } ]]
+    },
+    "Save to Laravel": {
+      "main": [[ { "node": "Route by Priority", "type": "main", "index": 0 } ]]
+    },
+    "Route by Priority": {
+      "main": [
+        [ { "node": "Format Urgent Telegram Message", "type": "main", "index": 0 } ],
+        []
+      ]
+    },
+    "Format Urgent Telegram Message": {
+      "main": [[ { "node": "Send Urgent Alert", "type": "main", "index": 0 } ]]
+    }
+  },
+  "settings": { "executionOrder": "v1" }
+}

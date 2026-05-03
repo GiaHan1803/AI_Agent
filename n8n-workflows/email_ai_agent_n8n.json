@@ -1,0 +1,260 @@
+{
+  "name": "Email AI Agent - Gmail + Gemini 2.5 Flash + Telegram",
+  "nodes": [
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [{ "mode": "everyMinute", "minute": 5 }]
+        },
+        "filters": {
+          "readStatus": "unread",
+          "labelIds": ["INBOX"]
+        },
+        "options": {
+          "downloadAttachments": false
+        }
+      },
+      "id": "node_gmail_trigger",
+      "name": "Gmail Trigger - Unread Emails",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1,
+      "position": [200, 300],
+      "credentials": {
+        "gmailOAuth2": { "id": "YOUR_GMAIL_CRED_ID", "name": "Gmail OAuth2" }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Làm sạch và chuẩn bị dữ liệu email\nconst items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const email = item.json;\n  \n  // Lấy body text, bỏ HTML tags\n  let body = email.text || email.snippet || '';\n  body = body.replace(/<[^>]*>/g, ' ').replace(/\\s+/g, ' ').trim();\n  \n  // Giới hạn 2000 ký tự để tiết kiệm token\n  if (body.length > 2000) {\n    body = body.substring(0, 2000) + '... [truncated]';\n  }\n  \n  results.push({\n    json: {\n      id: email.id,\n      threadId: email.threadId,\n      subject: email.subject || '(No Subject)',\n      from: email.from || '',\n      to: email.to || '',\n      date: email.date || new Date().toISOString(),\n      body: body,\n      labels: email.labelIds || []\n    }\n  });\n}\n\nreturn results;"
+      },
+      "id": "node_prepare_email",
+      "name": "Prepare Email Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [440, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={{ $env.GEMINI_API_KEY }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"system_instruction\": {\n    \"parts\": [{\n      \"text\": \"Bạn là Email AI Agent. Phân tích email và trả về JSON hợp lệ.\\n\\nPHÂN LOẠI PRIORITY:\\n- URGENT: cần phản hồi trong 24h, deadline gấp, từ khách hàng/sếp quan trọng, vấn đề blocker\\n- NORMAL: cần xử lý trong 2-3 ngày, không gấp\\n- FYI: chỉ đọc để biết, newsletter, auto-notification, không cần action\\n\\nOUTPUT FORMAT (chỉ trả JSON thuần, KHÔNG dùng markdown code block, KHÔNG thêm text nào khác):\\n{\\n  \\\"summary\\\": \\\"2-3 câu tóm tắt bằng tiếng Việt\\\",\\n  \\\"priority\\\": \\\"URGENT hoặc NORMAL hoặc FYI\\\",\\n  \\\"action_required\\\": \\\"mô tả action cụ thể nếu có, null nếu không cần\\\",\\n  \\\"deadline\\\": \\\"ngày/thời hạn cụ thể nếu đề cập, null nếu không có\\\",\\n  \\\"category\\\": \\\"work | personal | finance | newsletter | support | other\\\",\\n  \\\"sentiment\\\": \\\"positive | neutral | negative\\\",\\n  \\\"key_points\\\": [\\\"điểm chính 1\\\", \\\"điểm chính 2\\\"]\\n}\\n\\nRULES:\\n- Luôn trả về JSON hợp lệ, không có ký tự nào ngoài JSON\\n- key_points tối đa 3 điểm, mỗi điểm dưới 15 từ\\n- summary phải đủ để người đọc hiểu mà không cần đọc email gốc\\n- Nếu email là tiếng Anh, summary vẫn viết bằng tiếng Việt\"\n    }]\n  },\n  \"contents\": [{\n    \"role\": \"user\",\n    \"parts\": [{\n      \"text\": \"Phân tích email sau:\\n\\nTiêu đề: {{ $json.subject }}\\nTừ: {{ $json.from }}\\nNgày: {{ $json.date }}\\nNội dung:\\n{{ $json.body }}\"\n    }]\n  }],\n  \"generationConfig\": {\n    \"temperature\": 0.2,\n    \"maxOutputTokens\": 600,\n    \"responseMimeType\": \"application/json\"\n  }\n}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "node_ai_analyze",
+      "name": "AI Agent - Gemini 2.5 Flash",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse JSON response từ Gemini 2.5 Flash và merge với email data\nconst items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  let aiResponse = {};\n\n  try {\n    // Gemini response structure:\n    // item.json.candidates[0].content.parts[0].text\n    const candidates = item.json.candidates;\n    if (!candidates || candidates.length === 0) throw new Error('No candidates');\n\n    const rawText = candidates[0].content.parts[0].text || '{}';\n\n    // Gemini với responseMimeType=application/json thường trả JSON sạch\n    // Nhưng vẫn strip markdown fence phòng trường hợp có ```json ... ```\n    const cleaned = rawText\n      .replace(/^```json\\s*/i, '')\n      .replace(/^```\\s*/i, '')\n      .replace(/\\s*```$/i, '')\n      .trim();\n\n    aiResponse = JSON.parse(cleaned);\n  } catch (e) {\n    // Fallback an toàn nếu parse lỗi\n    aiResponse = {\n      summary: 'Không thể phân tích email này (parse error)',\n      priority: 'NORMAL',\n      action_required: null,\n      deadline: null,\n      category: 'other',\n      sentiment: 'neutral',\n      key_points: []\n    };\n  }\n\n  // Lấy email metadata từ node Prepare Email Data\n  const emailData = $('Prepare Email Data').item.json;\n\n  // Validate priority – chỉ chấp nhận 3 giá trị hợp lệ\n  const validPriorities = ['URGENT', 'NORMAL', 'FYI'];\n  const priority = validPriorities.includes(aiResponse.priority)\n    ? aiResponse.priority\n    : 'NORMAL';\n\n  results.push({\n    json: {\n      // Email metadata\n      email_id: emailData.id,\n      thread_id: emailData.threadId,\n      subject: emailData.subject,\n      from: emailData.from,\n      date: emailData.date,\n\n      // AI Analysis từ Gemini\n      summary: aiResponse.summary || '',\n      priority,\n      action_required: aiResponse.action_required || null,\n      deadline: aiResponse.deadline || null,\n      category: aiResponse.category || 'other',\n      sentiment: aiResponse.sentiment || 'neutral',\n      key_points: Array.isArray(aiResponse.key_points) ? aiResponse.key_points : [],\n\n      // Gemini usage info (tiện theo dõi quota)\n      gemini_input_tokens: item.json.usageMetadata?.promptTokenCount || 0,\n      gemini_output_tokens: item.json.usageMetadata?.candidatesTokenCount || 0,\n\n      processed_at: new Date().toISOString()\n    }\n  });\n}\n\nreturn results;"
+      },
+      "id": "node_parse_ai",
+      "name": "Parse AI Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [920, 300]
+    },
+    {
+      "parameters": {
+        "url": "http://laravel_app/api/emails",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "Accept", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"email_id\": \"{{ $json.email_id }}\",\n  \"thread_id\": \"{{ $json.thread_id }}\",\n  \"subject\": \"{{ $json.subject }}\",\n  \"from_address\": \"{{ $json.from }}\",\n  \"received_at\": \"{{ $json.date }}\",\n  \"summary\": \"{{ $json.summary }}\",\n  \"priority\": \"{{ $json.priority }}\",\n  \"action_required\": \"{{ $json.action_required }}\",\n  \"deadline\": \"{{ $json.deadline }}\",\n  \"category\": \"{{ $json.category }}\",\n  \"sentiment\": \"{{ $json.sentiment }}\",\n  \"key_points\": {{ JSON.stringify($json.key_points) }},\n  \"processed_at\": \"{{ $json.processed_at }}\"\n}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "node_save_laravel",
+      "name": "Save to Laravel API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [1160, 300],
+      "credentials": {
+        "httpHeaderAuth": { "id": "YOUR_LARAVEL_API_KEY_ID", "name": "Laravel API Key" }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": false },
+          "conditions": [
+            {
+              "id": "check_urgent",
+              "leftValue": "={{ $json.priority }}",
+              "rightValue": "URGENT",
+              "operator": { "type": "string", "operation": "equals" }
+            }
+          ]
+        }
+      },
+      "id": "node_check_priority",
+      "name": "IF - Is URGENT?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1400, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Format Telegram message cho URGENT email\nconst item = $input.first().json;\n\nconst priorityEmoji = {\n  'URGENT': '🔴',\n  'NORMAL': '🟡',\n  'FYI': '🔵'\n};\n\nconst categoryEmoji = {\n  'work': '💼',\n  'personal': '👤',\n  'finance': '💰',\n  'newsletter': '📰',\n  'support': '🛠',\n  'other': '📧'\n};\n\nconst sentimentEmoji = {\n  'positive': '😊',\n  'neutral': '😐',\n  'negative': '😟'\n};\n\nconst emoji = priorityEmoji[item.priority] || '📧';\nconst catEmoji = categoryEmoji[item.category] || '📧';\nconst sentEmoji = sentimentEmoji[item.sentiment] || '😐';\n\nlet message = `${emoji} *EMAIL KHẨN CẦN*\\n\\n`;\nmessage += `📌 *Tiêu đề:* ${item.subject}\\n`;\nmessage += `👤 *Từ:* ${item.from}\\n`;\nmessage += `${catEmoji} *Loại:* ${item.category} ${sentEmoji}\\n`;\nmessage += `🕐 *Nhận lúc:* ${new Date(item.date).toLocaleString('vi-VN')}\\n\\n`;\nmessage += `📝 *Tóm tắt:*\\n${item.summary}\\n`;\n\nif (item.action_required) {\n  message += `\\n⚡ *Cần làm:* ${item.action_required}`;\n}\n\nif (item.deadline) {\n  message += `\\n⏰ *Deadline:* ${item.deadline}`;\n}\n\nif (item.key_points && item.key_points.length > 0) {\n  message += `\\n\\n🔑 *Điểm chính:*`;\n  item.key_points.forEach(point => {\n    message += `\\n• ${point}`;\n  });\n}\n\nreturn [{ json: { message, priority: item.priority } }];"
+      },
+      "id": "node_format_urgent",
+      "name": "Format Urgent Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1640, 200]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Tích lũy email NORMAL/FYI vào daily digest buffer\n// Trong thực tế bạn có thể dùng n8n variables hoặc Redis\n// Ở đây ta chỉ ghi log, daily digest sẽ có workflow riêng\nconst item = $input.first().json;\n\nconst emoji = item.priority === 'NORMAL' ? '🟡' : '🔵';\n\nreturn [{\n  json: {\n    logged: true,\n    message: `${emoji} Email [${item.priority}] đã lưu vào DB: \"${item.subject}\"`\n  }\n}];"
+      },
+      "id": "node_log_normal",
+      "name": "Log Normal/FYI (to DB only)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1640, 420]
+    },
+    {
+      "parameters": {
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "text": "={{ $json.message }}",
+        "additionalFields": {
+          "parse_mode": "Markdown",
+          "disable_web_page_preview": true
+        }
+      },
+      "id": "node_telegram_urgent",
+      "name": "Telegram - Send Urgent Alert",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1,
+      "position": [1880, 200],
+      "credentials": {
+        "telegramApi": { "id": "YOUR_TELEGRAM_CRED_ID", "name": "Telegram Bot" }
+      }
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "hours", "hoursInterval": 24 }]
+        }
+      },
+      "id": "node_daily_schedule",
+      "name": "Daily Digest - 7AM Schedule",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1,
+      "position": [200, 620]
+    },
+    {
+      "parameters": {
+        "url": "http://laravel_app/api/emails/daily-digest",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Accept", "value": "application/json" }
+          ]
+        },
+        "options": {}
+      },
+      "id": "node_fetch_digest",
+      "name": "Fetch Daily Digest from Laravel",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [440, 620],
+      "credentials": {
+        "httpHeaderAuth": { "id": "YOUR_LARAVEL_API_KEY_ID", "name": "Laravel API Key" }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Format daily digest message\nconst data = $input.first().json;\nconst emails = data.emails || [];\n\nconst today = new Date().toLocaleDateString('vi-VN', {\n  weekday: 'long', year: 'numeric', month: 'long', day: 'numeric'\n});\n\nconst urgentList  = emails.filter(e => e.priority === 'URGENT');\nconst normalList  = emails.filter(e => e.priority === 'NORMAL');\nconst fyiList     = emails.filter(e => e.priority === 'FYI');\n\nlet message = `📬 *DAILY EMAIL DIGEST*\\n`;\nmessage += `📅 ${today}\\n`;\nmessage += `━━━━━━━━━━━━━━━━━━━\\n\\n`;\nmessage += `📊 *Tổng quan:* ${emails.length} email mới\\n`;\nmessage += `🔴 Khẩn: ${urgentList.length}  🟡 Bình thường: ${normalList.length}  🔵 FYI: ${fyiList.length}\\n\\n`;\n\nif (urgentList.length > 0) {\n  message += `🔴 *CẦN XỬ LÝ NGAY:*\\n`;\n  urgentList.slice(0, 5).forEach((e, i) => {\n    message += `${i+1}. ${e.subject}\\n   └ ${e.summary}\\n`;\n    if (e.action_required) message += `   ⚡ ${e.action_required}\\n`;\n  });\n  message += '\\n';\n}\n\nif (normalList.length > 0) {\n  message += `🟡 *CẦN XỬ LÝ:*\\n`;\n  normalList.slice(0, 5).forEach((e, i) => {\n    message += `${i+1}. ${e.subject}\\n   └ ${e.summary}\\n`;\n  });\n  message += '\\n';\n}\n\nmessage += `_Xem đầy đủ tại dashboard_`;\n\nreturn [{ json: { message } }];"
+      },
+      "id": "node_format_digest",
+      "name": "Format Daily Digest",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 620]
+    },
+    {
+      "parameters": {
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "text": "={{ $json.message }}",
+        "additionalFields": {
+          "parse_mode": "Markdown",
+          "disable_web_page_preview": true
+        }
+      },
+      "id": "node_telegram_digest",
+      "name": "Telegram - Send Daily Digest",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1,
+      "position": [920, 620],
+      "credentials": {
+        "telegramApi": { "id": "YOUR_TELEGRAM_CRED_ID", "name": "Telegram Bot" }
+      }
+    }
+  ],
+  "connections": {
+    "Gmail Trigger - Unread Emails": {
+      "main": [[{ "node": "Prepare Email Data", "type": "main", "index": 0 }]]
+    },
+    "Prepare Email Data": {
+      "main": [[{ "node": "AI Agent - Gemini 2.5 Flash", "type": "main", "index": 0 }]]
+    },
+    "AI Agent - Gemini 2.5 Flash": {
+      "main": [[{ "node": "Parse AI Response", "type": "main", "index": 0 }]]
+    },
+    "Parse AI Response": {
+      "main": [[{ "node": "Save to Laravel API", "type": "main", "index": 0 }]]
+    },
+    "Save to Laravel API": {
+      "main": [[{ "node": "IF - Is URGENT?", "type": "main", "index": 0 }]]
+    },
+    "IF - Is URGENT?": {
+      "main": [
+        [{ "node": "Format Urgent Message", "type": "main", "index": 0 }],
+        [{ "node": "Log Normal/FYI (to DB only)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Format Urgent Message": {
+      "main": [[{ "node": "Telegram - Send Urgent Alert", "type": "main", "index": 0 }]]
+    },
+    "Daily Digest - 7AM Schedule": {
+      "main": [[{ "node": "Fetch Daily Digest from Laravel", "type": "main", "index": 0 }]]
+    },
+    "Fetch Daily Digest from Laravel": {
+      "main": [[{ "node": "Format Daily Digest", "type": "main", "index": 0 }]]
+    },
+    "Format Daily Digest": {
+      "main": [[{ "node": "Telegram - Send Daily Digest", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveExecutionProgress": true,
+    "executionTimeout": 300
+  },
+  "tags": ["email", "ai-agent", "gmail", "gemini-flash", "telegram", "laravel"]
+}

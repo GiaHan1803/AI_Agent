@@ -1,0 +1,76 @@
+{
+  "id": "daily-digest-agent-02",
+  "name": "02 — Daily Digest Agent",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 7,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "id": "node-schedule",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1,
+      "position": [250, 300]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.LARAVEL_API_URL }}/api/emails/daily-digest",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Accept", "value": "application/json" }
+          ]
+        },
+        "options": { "timeout": 10000 }
+      },
+      "id": "node-fetch-digest",
+      "name": "Fetch Digest from Laravel",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [470, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const data = $input.first().json;\nconst urgent = data.urgent || [];\nconst normal = data.normal || [];\nconst fyi = data.fyi || [];\nconst total = data.total || 0;\n\nlet msg = `📬 *BÁO CÁO EMAIL HÔM NAY*\\n`;\nmsg += `━━━━━━━━━━━━━━━━━━━━\\n\\n`;\n\nif (total === 0) {\n  msg += `Không có email mới hôm nay 🎉`;\n  return [{ json: { message: msg } }];\n}\n\nmsg += `📊 Tổng: *${total}* email\\n`;\nmsg += `🔴 Urgent: *${urgent.length}* | 🟡 Normal: *${normal.length}* | 🟢 FYI: *${fyi.length}*\\n\\n`;\n\nif (urgent.length > 0) {\n  msg += `🚨 *URGENT — Cần xử lý ngay:*\\n`;\n  urgent.slice(0, 5).forEach((e, i) => {\n    msg += `${i+1}. *${e.subject}*\\n`;\n    msg += `   📝 ${e.summary || 'Chưa có tóm tắt'}\\n`;\n    if (e.action_required) msg += `   ⚡ ${e.action_required}\\n`;\n    msg += `\\n`;\n  });\n}\n\nif (normal.length > 0) {\n  msg += `📋 *NORMAL — Cần xem:*\\n`;\n  normal.slice(0, 3).forEach((e, i) => {\n    msg += `${i+1}. *${e.subject}*\\n`;\n    msg += `   📝 ${e.summary || 'Chưa có tóm tắt'}\\n`;\n  });\n  msg += `\\n`;\n}\n\nif (fyi.length > 0) {\n  msg += `ℹ️ FYI: ${fyi.length} email chỉ để biết\\n`;\n}\n\nreturn [{ json: { message: msg } }];"
+      },
+      "id": "node-format-digest",
+      "name": "Format Digest Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [690, 300]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "={{ $json.message }}",
+        "additionalFields": { "parse_mode": "Markdown" }
+      },
+      "id": "node-telegram-digest",
+      "name": "Send Daily Digest",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1,
+      "position": [910, 300],
+      "credentials": { "telegramApi": { "id": "", "name": "telegramApi" } }
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [[ { "node": "Fetch Digest from Laravel", "type": "main", "index": 0 } ]]
+    },
+    "Fetch Digest from Laravel": {
+      "main": [[ { "node": "Format Digest Message", "type": "main", "index": 0 } ]]
+    },
+    "Format Digest Message": {
+      "main": [[ { "node": "Send Daily Digest", "type": "main", "index": 0 } ]]
+    }
+  },
+  "settings": { "executionOrder": "v1" }
+}

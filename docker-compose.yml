@@ -1,0 +1,107 @@
+services:
+  # 1. MySQL
+  mysql:
+    image: mysql:8
+    container_name: ea_mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: email_agent
+      MYSQL_USER: user
+      MYSQL_PASSWORD: password
+      MYSQL_ROOT_PASSWORD: rootpassword
+    ports:
+      - "3307:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    networks:
+      - agent_network
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-prootpassword"]
+      retries: 3
+      timeout: 5s
+
+  # 2. Laravel (PHP-FPM)
+  laravel:
+    build:
+      context: ./laravel
+      dockerfile: Dockerfile
+    container_name: ea_laravel
+    restart: unless-stopped
+    volumes:
+      - ./laravel:/var/www/html
+    environment:
+      APP_KEY: base64:dummykey12345678901234567890123456=
+      APP_ENV: local
+      APP_DEBUG: "true"
+      DB_CONNECTION: mysql
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_DATABASE: email_agent
+      DB_USERNAME: root
+      DB_PASSWORD: rootpassword
+    depends_on:
+      mysql:
+        condition: service_healthy
+    networks:
+      - agent_network
+
+  # 3. Nginx (Proxy → Laravel)
+  nginx:
+    image: nginx:alpine
+    container_name: ea_nginx
+    restart: unless-stopped
+    ports:
+      - "8000:80"
+    volumes:
+      - ./laravel:/var/www/html
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf
+    depends_on:
+      - laravel
+    networks:
+      - agent_network
+
+  # 4. n8n (Brain)
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: ea_n8n
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      - N8N_BASIC_AUTH_ACTIVE=true
+      - N8N_BASIC_AUTH_USER=admin
+      - N8N_BASIC_AUTH_PASSWORD=admin123
+      - WEBHOOK_URL=http://localhost:5678/
+      - GENERIC_TIMEZONE=Asia/Ho_Chi_Minh
+      - N8N_HOST=localhost
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=http
+    volumes:
+      - n8n_data:/home/node/.n8n
+    networks:
+      - agent_network
+
+  # 5. React Frontend
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: ea_frontend
+    restart: unless-stopped
+    ports:
+      - "5174:5173"
+    environment:
+      - CHOKIDAR_USEPOLLING=true
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    networks:
+      - agent_network
+
+volumes:
+  mysql_data:
+  n8n_data:
+
+networks:
+  agent_network:
+    driver: bridge
